@@ -2,6 +2,7 @@ package filesystem_exfat
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	iofs "io/fs"
 	"os"
@@ -147,10 +148,11 @@ func (f *exfatFile) Truncate(size int64) error {
 // directory entry with it — so Sync's whole job is to push the layer beneath.
 // When that layer has a Sync (an *os.File, which is the normal case: Open uses
 // os.OpenFile, and this is fsync(2)) it is called and its error returned. When
-// it has none — an in-memory image in a test, a caller's own io.WriterAt — the
-// data is already as durable as that layer makes it and Sync returns nil,
-// having done nothing, because there is nothing left to do rather than because
-// the guarantee was quietly dropped.
+// it has none — an in-memory image in a test, a caller's own io.WriterAt —
+// durability cannot be established and Sync returns ErrSyncUnsupported (it used
+// to return nil, which a fsync-failure latch above it could not tell from a
+// real flush). A volume opened over a bare reader, which refuses every write,
+// has nothing to make durable and returns nil.
 //
 // A server answering NFSv3 COMMIT can therefore report FILE_SYNC honestly on a
 // file-backed image, which is the case that matters.
@@ -164,9 +166,24 @@ func (f *exfatFile) Sync() error {
 		if err := s.Sync(); err != nil {
 			return fmt.Errorf("exfat: sync image: %w", err)
 		}
+		return nil
 	}
-	return nil
+	if _, ro := f.fs.f.(readerAt); ro {
+		// A volume opened over a bare reader refuses every write, so there
+		// is nothing to make durable and nothing was claimed.
+		return nil
+	}
+	return ErrSyncUnsupported
 }
+
+// ErrSyncUnsupported is what Sync returns when the volume's backing store is
+// writable but has no Sync of its own (an in-memory image, a caller's bare
+// io.WriterAt). It wraps errors.ErrUnsupported, the way fsync(2) answers
+// EINVAL for an object that cannot be synchronised: the caller learns that
+// durability was NOT established instead of being told it was. A caller that
+// only wants the data written, not durable, may treat it as success with
+// errors.Is(err, ErrSyncUnsupported).
+var ErrSyncUnsupported = fmt.Errorf("exfat: the backing store has no Sync, so durability cannot be promised: %w", errors.ErrUnsupported)
 
 // resizeLocked changes the file's length to newSize, allocating or freeing
 // clusters and rewriting the Stream Extension entry. f.mu must be held for

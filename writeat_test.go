@@ -1024,8 +1024,8 @@ func TestSyncForwardsToTheBackingHandle(t *testing.T) {
 }
 
 // noSyncRW models a backing store with no Sync at all — a memory image, or a
-// caller's own io.WriterAt. There is nothing to flush, so Sync must succeed
-// rather than invent a failure.
+// caller's own io.WriterAt. Sync cannot make anything durable there, so it must
+// say so (ErrSyncUnsupported) rather than report a success that did not happen.
 type noSyncRW struct {
 	r io.ReaderAt
 	w io.WriterAt
@@ -1039,8 +1039,9 @@ func TestSyncWithoutABackingSync(t *testing.T) {
 	fs, w := openWritable(t, wpattern(10, 6))
 	inner := fs.f
 	fs.f = noSyncRW{r: inner, w: inner}
-	if err := w.Sync(); err != nil {
-		t.Fatalf("Sync with no backing Sync = %v, want nil", err)
+	err := w.Sync()
+	if !errors.Is(err, ErrSyncUnsupported) || !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("Sync with no backing Sync = %v, want ErrSyncUnsupported (wrapping errors.ErrUnsupported)", err)
 	}
 }
 
