@@ -167,7 +167,7 @@ if o, ok := fs.(filesystem.Opener); ok {
     if w, ok := f.(filesystem.WritableFile); ok {
         _, err = w.WriteAt(buf, 1<<30) // io.WriterAt semantics, exactly
         _ = w.Truncate(1 << 20)        // grow zero-fills; shrink frees clusters
-        _ = w.Sync()                   // fsync(2) on a file-backed image
+        _ = w.Sync()                   // fsync(2) on a file-backed image, also through OpenReader(*os.File)
     }
 }
 // Recorded timestamps (filesystem.TimesReader, interface v0.6.0): Btime and
