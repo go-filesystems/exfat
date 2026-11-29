@@ -49,6 +49,12 @@ var ErrReadOnlyReader = errors.New("exfat: this filesystem was opened over a rea
 // needs, taking the write side when the reader happens to have one.
 func readOnlyOrWritable(r io.ReaderAt) diskRW {
 	if w, ok := r.(io.WriterAt); ok {
+		// Forward Sync only when the caller's value has one (an *os.File does):
+		// File.Sync's promise is that the backing store has the data, and an
+		// adapter that hid the method made it succeed with nothing flushed.
+		if s, ok := r.(syncer); ok {
+			return syncReadWriteAt{readWriteAt{r, w}, s}
+		}
 		return readWriteAt{r, w}
 	}
 	return readerAt{r}
@@ -71,3 +77,14 @@ type readWriteAt struct {
 func (a readWriteAt) ReadAt(p []byte, off int64) (int, error)  { return a.r.ReadAt(p, off) }
 func (a readWriteAt) WriteAt(p []byte, off int64) (int, error) { return a.w.WriteAt(p, off) }
 func (a readWriteAt) Close() error                             { return nil }
+
+// syncer is the optional flush a backing store may have (*os.File.Sync).
+type syncer interface{ Sync() error }
+
+// syncReadWriteAt is readWriteAt over a backing that can be flushed.
+type syncReadWriteAt struct {
+	readWriteAt
+	s syncer
+}
+
+func (a syncReadWriteAt) Sync() error { return a.s.Sync() }

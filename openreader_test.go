@@ -162,3 +162,66 @@ func TestOpenReaderRefusals(t *testing.T) {
 }
 
 var _ filesystem.Filesystem = (*exfatFS)(nil)
+
+// syncCountingImage is an image whose backing store has a Sync, and counts it.
+type syncCountingImage struct {
+	*memImage
+	syncs int
+	err   error
+}
+
+func (s *syncCountingImage) Sync() error { s.syncs++; return s.err }
+
+// A FLUSH answered through a volume opened by OpenReader must reach the backing
+// store's Sync: the adapter that takes the write side used to hide it, so the
+// call was dropped and Sync reported success with nothing flushed.
+func TestOpenReaderForwardsSyncToTheBacking(t *testing.T) {
+	img := &syncCountingImage{memImage: newMemImage(exfatTestSize)}
+	if _, err := FormatImage(img, exfatTestSize, FormatConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	fs, err := OpenReader(img, exfatTestSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fs.Close()
+	if err := fs.WriteFile("/S.BIN", []byte("data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f, err := fs.(filesystem.Opener).OpenFile("/S.BIN")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	w := probeWritable(t, f)
+	if _, err := w.WriteAt([]byte("more"), 0); err != nil {
+		t.Fatal(err)
+	}
+	before := img.syncs
+	if err := w.Sync(); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	if img.syncs != before+1 {
+		t.Fatalf("backing Sync called %d times by one file Sync, want 1", img.syncs-before)
+	}
+	// A failing backing Sync is reported, not swallowed.
+	img.err = errInjected
+	if err := w.Sync(); !errors.Is(err, errInjected) {
+		t.Fatalf("Sync = %v, want the backing error", err)
+	}
+}
+
+// Nothing is invented where the backing has no Sync: the adapter must not gain
+// one, and Sync succeeds as it always did.
+func TestOpenReaderDoesNotInventASync(t *testing.T) {
+	img := newMemImage(exfatTestSize)
+	if _, err := FormatImage(img, exfatTestSize, FormatConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := readOnlyOrWritable(img).(interface{ Sync() error }); ok {
+		t.Fatal("an adapter over a backing with no Sync has one")
+	}
+	if _, ok := readOnlyOrWritable(bytes.NewReader(nil)).(interface{ Sync() error }); ok {
+		t.Fatal("a read-only adapter has a Sync")
+	}
+}
