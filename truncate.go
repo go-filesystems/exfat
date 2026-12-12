@@ -68,10 +68,13 @@ func (fs *exfatFS) Truncate(path string, newSize int64) error {
 
 	// Free the old chain before allocating the new one so shrink reclaims
 	// clusters and grow can reuse them.
-	if oldCluster >= 2 {
-		if err := fs.freeChain(oldCluster); err != nil {
-			return err
-		}
+	// The allocation is validated in full before anything is released.
+	plan, err := fs.planFree(oldCluster, stream[1], oldSize)
+	if err != nil {
+		return err
+	}
+	if err := plan.apply(fs); err != nil {
+		return err
 	}
 	var firstCluster uint32
 	if len(newData) > 0 {

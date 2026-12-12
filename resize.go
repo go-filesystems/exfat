@@ -56,6 +56,9 @@ func (fs *exfatFS) resize(newSizeBytes int64, shrink bool) error {
 	if newSizeBytes <= 0 {
 		return fmt.Errorf("exfat: resize: invalid size %d", newSizeBytes)
 	}
+	if fs.bitmapErr != nil {
+		return fs.bitmapErr
+	}
 	bytesPerSector := int64(fs.info.BytesPerSector())
 	clusterSize := int64(fs.info.ClusterSize())
 
@@ -197,6 +200,9 @@ func (fs *exfatFS) bitmapChainCapacity() (uint64, error) {
 		if nextCluster < 2 {
 			break
 		}
+		if !fs.validCluster(nextCluster) {
+			return 0, fmt.Errorf("exfat: bitmap chain leaves the cluster heap at cluster %d", nextCluster)
+		}
 		cluster = nextCluster
 	}
 	return clusters * clusterSize, nil
@@ -294,6 +300,9 @@ func (fs *exfatFS) readBitmapBytes(start, n uint64) ([]byte, error) {
 		if nc < 2 || nc >= 0xFFFFFFF8 {
 			return out, nil
 		}
+		if !fs.validCluster(nc) {
+			return nil, fmt.Errorf("exfat: bitmap chain leaves the cluster heap at cluster %d", nc)
+		}
 		cluster = nc
 		start -= clusterSize
 	}
@@ -319,6 +328,9 @@ func (fs *exfatFS) readBitmapBytes(start, n uint64) ([]byte, error) {
 		nc := binary.LittleEndian.Uint32(next[:])
 		if nc < 2 || nc >= 0xFFFFFFF8 {
 			break
+		}
+		if !fs.validCluster(nc) {
+			return nil, fmt.Errorf("exfat: bitmap chain leaves the cluster heap at cluster %d", nc)
 		}
 		cluster = nc
 		innerOffset = 0

@@ -147,6 +147,9 @@ func (fs *exfatFS) chainClusters(start uint32, size uint64) ([]uint32, int64, er
 		if uint64(covered) >= size {
 			break
 		}
+		if !fs.validCluster(cluster) {
+			return nil, 0, fmt.Errorf("exfat: cluster chain from %d: cluster %d is outside the cluster heap (2..%d)", start, cluster, uint64(fs.info.ClusterCount)+1)
+		}
 		if err := seen.Check(uint64(cluster)); err != nil {
 			return nil, 0, fmt.Errorf("exfat: cluster chain from %d: %w", start, err)
 		}
