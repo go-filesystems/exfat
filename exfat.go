@@ -619,14 +619,8 @@ func (fs *exfatFS) Rename(oldPath, newPath string) error {
 		if err != nil {
 			return err
 		}
+		// The deletion only marks entries unused, so oldOff stays valid.
 		exfatDeleteEntry(newBuf, newOff, newSec)
-		if sameDir {
-			// The deletion only marks entries unused, so offsets stay valid.
-			oldOff, oldSec = exfatFindEntry(oldBuf, oldName)
-			if oldOff < 0 {
-				return fmt.Errorf("exfat: %q not found: %w", oldPath, iofs.ErrNotExist)
-			}
-		}
 	}
 	exfatDeleteEntry(oldBuf, oldOff, oldSec)
 	nameWords := utf16.Encode([]rune(newName))
@@ -1517,9 +1511,6 @@ func (fs *exfatFS) planFree(start uint32, flags uint8, size uint64) (freePlan, e
 	if flags&exfatFlagNoFatChain == 0 {
 		chain, err := fs.chainOf(start)
 		return freePlan{clusters: chain, clearFAT: true}, err
-	}
-	if !fs.validCluster(start) {
-		return freePlan{}, fmt.Errorf("exfat: free run from cluster %d: outside the cluster heap (2..%d)", start, uint64(fs.info.ClusterCount)+1)
 	}
 	cs := fs.info.ClusterSize()
 	n := size / cs
