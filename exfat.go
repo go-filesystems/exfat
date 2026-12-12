@@ -1014,20 +1014,6 @@ func (entry rootDirEntry) mode() uint16 {
 	return exfatModeFile
 }
 
-func rootPathName(path string, prefix string) (string, error) {
-	if !strings.HasPrefix(path, "/") {
-		return "", fmt.Errorf("%s: unsupported path %q", prefix, path)
-	}
-	name := strings.TrimPrefix(path, "/")
-	if name == "" {
-		return "", nil
-	}
-	if strings.Contains(name, "/") {
-		return "", fmt.Errorf("%s: nested paths are not supported %q", prefix, path)
-	}
-	return name, nil
-}
-
 // pathComponents splits a path like "/a/b/c" into ["a", "b", "c"].
 func pathComponents(path string) []string {
 	path = strings.TrimPrefix(path, "/")

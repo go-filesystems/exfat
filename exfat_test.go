@@ -350,22 +350,6 @@ func TestRootHelpers(t *testing.T) {
 	if got := (rootDirEntry{attr: 0x20}).mode(); got != exfatModeFile {
 		t.Fatalf("mode(normal file) = %o, want %o", got, exfatModeFile)
 	}
-	name, err := rootPathName("/", "exfat")
-	if err != nil {
-		t.Fatalf("rootPathName(/): %v", err)
-	}
-	if name != "" {
-		t.Fatalf("rootPathName(/) = %q, want empty string", name)
-	}
-	if name, err := rootPathName("/hello", "exfat"); err != nil || name != "hello" {
-		t.Fatalf("rootPathName(/hello) = %q, %v, want hello, nil", name, err)
-	}
-	if _, err := rootPathName("/a/b", "exfat"); err == nil {
-		t.Fatal("rootPathName(/a/b) error = nil, want error")
-	}
-	if _, err := rootPathName("noabs", "exfat"); err == nil {
-		t.Fatal("rootPathName(noabs) error = nil, want error")
-	}
 }
 
 func TestStatMalformedRoot(t *testing.T) {

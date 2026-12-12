@@ -42,7 +42,26 @@ out-of-memory kill:
   claims cannot size a multi-gigabyte cluster list;
 - a directory is at most 256 MiB (8388608 entries of 32 bytes, Linux
   `MAX_EXFAT_DENTRIES`), not 256 clusters of up to 32 MiB;
-- an allocation bitmap larger than the image is refused.
+- an allocation bitmap larger than the image is refused;
+- every FAT entry and bitmap bit written is first checked to lie inside the FAT
+  or bitmap the boot sector describes, and the boot sector is cross-checked
+  (FAT, cluster heap and root cluster must fit in the volume), so writes stay
+  inside the FAT, bitmap and heap the boot sector describes. The boot
+  sector's `VolumeLength` is not yet checked against the partition or image
+  size, so on a partitioned disk an image that overstates it can still reach
+  the next partition ([#62](https://github.com/go-filesystems/exfat/issues/62));
+- a cluster number outside the heap is refused when a chain, a directory or a
+  free list is walked, and a hostile free list is refused before any bit is
+  cleared (the volume is left untouched).
+
+`WriteFile` and `Rename` plan and validate everything before the first write,
+and a refusal leaves the volume byte-identical (`Rename` also keeps the
+`NoFatChain` flag, refuses a directory move into itself or its own subtree, and
+refuses to replace a directory by a file, a file by a directory, or a
+directory by a directory). `Truncate` validates
+before it frees but still frees before it writes the new data, so a failing
+disk can lose the tail; see
+[#52](https://github.com/go-filesystems/exfat/issues/52).
 
 When the reader cannot say how long it is, the length is found by probing
 single bytes (about `2*log2(size)` reads).
@@ -77,6 +96,9 @@ disk), see the kerneljudge README.
 
 - exFAT does not support POSIX symlinks or POSIX permissions/ACLs.
 - Metadata is limited compared to POSIX filesystems (no ownership, no Unix permissions).
+- Boot-region, entry-set and Up-case checksums are not verified on read.
+- Only the first FAT is maintained: `VolumeDirty` is not set while writing and a
+  TexFAT volume (two FATs, `ActiveFat`) gets its second FAT left stale.
 - No journaling; this implementation is intended for tooling and tests, not production workloads.
 
 ## Module

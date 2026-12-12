@@ -4,7 +4,11 @@ import (
 	"encoding/binary"
 	"fmt"
 	"os"
+
+	filesystem "github.com/go-filesystems/interface"
 )
+
+var _ filesystem.Resizer = (*exfatFS)(nil)
 
 // resizeFile is the subset of *os.File that Grow/Shrink need. Pulled into
 // an interface so tests can wire a wrapper that, for example, validates
