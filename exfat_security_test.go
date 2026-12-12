@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/go-volumes/gpt"
@@ -159,8 +160,10 @@ func TestFreeChainLoopLimit(t *testing.T) {
 	if err == nil {
 		t.Fatal("freeChain(long chain) error = nil, want loop-limit error")
 	}
-	if !errors.Is(err, safeio.ErrLoopLimit) {
-		t.Fatalf("freeChain(long chain) error = %v, want ErrLoopLimit", err)
+	// Cluster validation now refuses the chain where it leaves the heap, before
+	// the loop guard (a chain inside the heap longer than the heap must cycle).
+	if !errors.Is(err, safeio.ErrLoopLimit) && !strings.Contains(err.Error(), "outside the cluster heap") {
+		t.Fatalf("freeChain(long chain) error = %v, want ErrLoopLimit or an out-of-heap refusal", err)
 	}
 }
 
@@ -224,8 +227,8 @@ func TestWriteDirBufLoopLimit(t *testing.T) {
 	if err == nil {
 		t.Fatal("writeDirBuf(long chain) error = nil, want loop-limit error")
 	}
-	if !errors.Is(err, safeio.ErrLoopLimit) {
-		t.Fatalf("writeDirBuf(long chain) error = %v, want ErrLoopLimit", err)
+	if !errors.Is(err, safeio.ErrLoopLimit) && !strings.Contains(err.Error(), "outside the cluster heap") {
+		t.Fatalf("writeDirBuf(long chain) error = %v, want ErrLoopLimit or an out-of-heap refusal", err)
 	}
 }
 

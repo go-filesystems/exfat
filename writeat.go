@@ -412,6 +412,9 @@ func (fs *exfatFS) allocClusterRun(n int) ([]uint32, error) {
 	if n <= 0 {
 		return nil, nil
 	}
+	if fs.bitmapErr != nil {
+		return nil, fs.bitmapErr
+	}
 	last := int64(fs.info.ClusterCount) + 2
 	if fatEntries := int64(fs.info.FATLength) * int64(fs.info.BytesPerSector()) / 4; fatEntries < last {
 		last = fatEntries

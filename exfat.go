@@ -120,6 +120,11 @@ type exfatFS struct {
 	// older / minimal images that this driver also tolerates reading).
 	bitmapCluster uint32
 	bitmapLength  uint64
+	// bitmapErr is set when the root directory holds an Allocation Bitmap entry
+	// whose location or length cannot be right for this volume (spec 7.1). Reads
+	// still work; every operation that would allocate or free refuses with it,
+	// because trusting such an entry means writing outside the cluster heap.
+	bitmapErr error
 	// upcase is the volume's Up-case Table, loaded on the first write.
 	upcase []uint16
 	// entries caches parsed directories for path resolution; dropped on every
@@ -175,21 +180,31 @@ func openAt(f diskRW, off int64) (filesystem.Filesystem, error) {
 	// sync with the FAT. A missing bitmap is non-fatal: the writer will
 	// simply skip bitmap updates, which yields a still-readable image
 	// that just won't pass the strictest fsck variants.
-	if bc, bl, err := findBitmap(f, info, off); err == nil && bc >= 2 {
+	bc, bl, err := fs.findBitmap()
+	switch {
+	case err != nil && errors.Is(err, errBadBitmap):
+		fs.bitmapErr = err
+	case err == nil && bc >= 2:
 		fs.bitmapCluster = bc
 		fs.bitmapLength = bl
 	}
 	return fs, nil
 }
 
-// findBitmap scans the first cluster of the root directory looking for
-// the Allocation Bitmap system file entry (type 0x81). On success it
-// returns (firstCluster, dataLengthBytes). The driver tolerates images
-// that lack a bitmap entry — a fresh image produced by an older mkfs
-// might omit it — by returning (0, 0, nil).
-func findBitmap(rd diskRW, info Info, partOffset int64) (uint32, uint64, error) {
-	off := info.RootDirOffset(partOffset)
-	buf, err := readBacked(rd, off, int64(info.ClusterSize()))
+// errBadBitmap marks an Allocation Bitmap entry that fails the checks of spec
+// 7.1 against the boot sector.
+var errBadBitmap = errors.New("exfat: invalid allocation bitmap entry")
+
+// findBitmap scans the root directory (its whole cluster chain, not just the
+// first cluster) for the Allocation Bitmap entry (type 0x81). On success it
+// returns (firstCluster, dataLengthBytes). The driver tolerates images that
+// lack a bitmap entry -- a fresh image produced by an older mkfs might omit it
+// -- by returning (0, 0, nil). An entry that is present but cannot describe
+// this volume yields errBadBitmap: its FirstCluster must lie in the cluster
+// heap, its DataLength must cover ceil(ClusterCount/8) bytes, and the run it
+// describes must end inside the heap (spec 7.1.4, 7.1.5).
+func (fs *exfatFS) findBitmap() (uint32, uint64, error) {
+	buf, err := fs.readDirBuf(fs.info.RootDirectoryCluster)
 	if err != nil {
 		return 0, 0, fmt.Errorf("exfat: read root directory: %w", err)
 	}
@@ -201,10 +216,39 @@ func findBitmap(rd diskRW, info Info, partOffset int64) (uint32, uint64, error) 
 		case 0x81: // Allocation Bitmap
 			cluster := le.Uint32(buf[offset+20 : offset+24])
 			length := le.Uint64(buf[offset+24 : offset+32])
+			if err := fs.checkBitmapExtent(cluster, length); err != nil {
+				return 0, 0, err
+			}
 			return cluster, length, nil
 		}
 	}
 	return 0, 0, nil
+}
+
+// checkBitmapExtent validates a bitmap's declared location against the volume.
+func (fs *exfatFS) checkBitmapExtent(cluster uint32, length uint64) error {
+	if !fs.validCluster(cluster) {
+		return fmt.Errorf("%w: first cluster %d outside 2..%d", errBadBitmap, cluster, uint64(fs.info.ClusterCount)+1)
+	}
+	need := (uint64(fs.info.ClusterCount) + 7) / 8
+	if length < need {
+		return fmt.Errorf("%w: length %d is shorter than the %d bytes %d clusters need", errBadBitmap, length, need, fs.info.ClusterCount)
+	}
+	cs := fs.info.ClusterSize()
+	if length > fs.maxChainBytes() {
+		return fmt.Errorf("%w: length %d exceeds the cluster heap", errBadBitmap, length)
+	}
+	run := (length + cs - 1) / cs
+	if uint64(cluster)+run-1 > uint64(fs.info.ClusterCount)+1 {
+		return fmt.Errorf("%w: %d bytes from cluster %d run past the cluster heap", errBadBitmap, length, cluster)
+	}
+	return nil
+}
+
+// validCluster reports whether c can name a cluster of the heap: 2 through
+// ClusterCount+1 (spec 3.1.x ClusterCount, 4.1 FAT entries).
+func (fs *exfatFS) validCluster(c uint32) bool {
+	return c >= 2 && uint64(c) <= uint64(fs.info.ClusterCount)+1
 }
 
 // Close releases the underlying file handle.
@@ -269,16 +313,26 @@ func (fs *exfatFS) WriteFile(path string, data []byte, perm os.FileMode) error {
 	if err != nil {
 		return err
 	}
+	// Nothing is written until the old allocation has been validated and a
+	// slot for the new entry found (#52): a refusal leaves the old file alone.
 	existingOff, existingSec := exfatFindEntry(rootBuf, name)
+	var plan freePlan
 	if existingOff >= 0 {
 		stream := rootBuf[existingOff+dirEntrySize : existingOff+2*dirEntrySize]
-		oldCluster := binary.LittleEndian.Uint32(stream[20:24])
-		if oldCluster >= 2 {
-			if err := fs.freeChain(oldCluster); err != nil {
-				return err
-			}
+		if binary.LittleEndian.Uint16(rootBuf[existingOff+4:existingOff+6])&uint16(exfatAttrDir) != 0 {
+			return fmt.Errorf("exfat: %q is a directory", path)
+		}
+		plan, err = fs.planFree(binary.LittleEndian.Uint32(stream[20:24]), stream[1], binary.LittleEndian.Uint64(stream[24:32]))
+		if err != nil {
+			return err
 		}
 		exfatDeleteEntry(rootBuf, existingOff, existingSec)
+	}
+	nameWords := utf16.Encode([]rune(name))
+	numNameEntries := (len(nameWords) + nameCharsPerEntry - 1) / nameCharsPerEntry
+	freeOff := exfatFindFreeSlot(rootBuf, 2+numNameEntries)
+	if freeOff < 0 {
+		return fmt.Errorf("exfat: directory is full")
 	}
 	var firstCluster uint32
 	if len(data) > 0 {
@@ -287,18 +341,15 @@ func (fs *exfatFS) WriteFile(path string, data []byte, perm os.FileMode) error {
 			return err
 		}
 	}
-	nameWords := utf16.Encode([]rune(name))
-	numNameEntries := (len(nameWords) + nameCharsPerEntry - 1) / nameCharsPerEntry
-	freeOff := exfatFindFreeSlot(rootBuf, 2+numNameEntries)
-	if freeOff < 0 {
-		return fmt.Errorf("exfat: directory is full")
-	}
 	var attrs uint16 = 0x20 // archive
 	if perm&0o200 == 0 {
 		attrs |= uint16(exfatAttrReadOnly)
 	}
 	copy(rootBuf[freeOff:], fs.entrySet(name, attrs, firstCluster, uint64(len(data))))
-	return fs.writeDirBuf(parentCluster, rootBuf)
+	if err := fs.writeDirBuf(parentCluster, rootBuf); err != nil {
+		return err
+	}
+	return plan.apply(fs)
 }
 
 // ReadLink always returns an error; exFAT does not support symbolic links.
@@ -368,10 +419,8 @@ func (fs *exfatFS) DeleteFile(path string) error {
 	}
 	stream := rootBuf[entryOff+dirEntrySize : entryOff+2*dirEntrySize]
 	firstCluster := binary.LittleEndian.Uint32(stream[20:24])
-	if firstCluster >= 2 {
-		if err := fs.freeChain(firstCluster); err != nil {
-			return err
-		}
+	if err := fs.freeEntryData(firstCluster, stream[1], binary.LittleEndian.Uint64(stream[24:32])); err != nil {
+		return err
 	}
 	exfatDeleteEntry(rootBuf, entryOff, entrySec)
 	return fs.writeDirBuf(parentCluster, rootBuf)
@@ -463,10 +512,8 @@ func (fs *exfatFS) deleteAllContents(dirCluster uint32) error {
 				return err
 			}
 		}
-		if cluster >= 2 {
-			if err := fs.freeChain(cluster); err != nil {
-				return err
-			}
+		if err := fs.freeEntryData(cluster, stream[1], le.Uint64(stream[24:32])); err != nil {
+			return err
 		}
 		offset += secondaryCount * dirEntrySize
 	}
@@ -500,7 +547,7 @@ func (fs *exfatFS) DeleteDir(path string) error {
 		if err := fs.deleteAllContents(firstCluster); err != nil {
 			return err
 		}
-		if err := fs.freeChain(firstCluster); err != nil {
+		if err := fs.freeEntryData(firstCluster, stream[1], binary.LittleEndian.Uint64(stream[24:32])); err != nil {
 			return err
 		}
 	}
@@ -535,10 +582,20 @@ func (fs *exfatFS) Rename(oldPath, newPath string) error {
 	oldStream := oldBuf[oldOff+dirEntrySize : oldOff+2*dirEntrySize]
 	oldCluster := binary.LittleEndian.Uint32(oldStream[20:24])
 	oldSize := binary.LittleEndian.Uint64(oldStream[24:32])
+	oldFlags := oldStream[1]
+	oldIsDir := oldAttrs&uint16(exfatAttrDir) != 0
+
+	// A directory cannot be moved into itself or into one of its descendants.
+	if oldIsDir && oldCluster >= 2 {
+		if err := fs.checkNotInside(oldCluster, newParentCluster); err != nil {
+			return fmt.Errorf("exfat: rename %q to %q: %w", oldPath, newPath, err)
+		}
+	}
 
 	// Read destination parent directory (may be same as source)
+	sameDir := newParentCluster == oldParentCluster
 	var newBuf []byte
-	if newParentCluster == oldParentCluster {
+	if sameDir {
 		newBuf = oldBuf
 	} else {
 		newBuf, err = fs.readDirBuf(newParentCluster)
@@ -546,52 +603,142 @@ func (fs *exfatFS) Rename(oldPath, newPath string) error {
 			return err
 		}
 	}
+
+	// Everything below up to the first write only inspects and edits the
+	// in-memory directory buffers: a refusal (type mismatch, hostile target
+	// chain, no free slot) leaves the volume untouched, target included.
+	var plan freePlan
 	newOff, newSec := exfatFindEntry(newBuf, newName)
 	if newOff >= 0 {
+		newAttrs := binary.LittleEndian.Uint16(newBuf[newOff+4 : newOff+6])
 		newStream := newBuf[newOff+dirEntrySize : newOff+2*dirEntrySize]
-		newCluster := binary.LittleEndian.Uint32(newStream[20:24])
-		if newCluster >= 2 {
-			if err := fs.freeChain(newCluster); err != nil {
-				return err
-			}
+		if newAttrs&uint16(exfatAttrDir) != 0 || oldIsDir {
+			return fmt.Errorf("exfat: rename %q to %q: destination exists and a directory is involved", oldPath, newPath)
+		}
+		plan, err = fs.planFree(binary.LittleEndian.Uint32(newStream[20:24]), newStream[1], binary.LittleEndian.Uint64(newStream[24:32]))
+		if err != nil {
+			return err
 		}
 		exfatDeleteEntry(newBuf, newOff, newSec)
-	}
-
-	if newParentCluster == oldParentCluster {
-		// Recalculate oldOff after potential delete above
-		oldOff, oldSec = exfatFindEntry(oldBuf, oldName)
-		oldAttrs = binary.LittleEndian.Uint16(oldBuf[oldOff+4 : oldOff+6])
-		oldStream = oldBuf[oldOff+dirEntrySize : oldOff+2*dirEntrySize]
-		oldCluster = binary.LittleEndian.Uint32(oldStream[20:24])
-		oldSize = binary.LittleEndian.Uint64(oldStream[24:32])
-		exfatDeleteEntry(oldBuf, oldOff, oldSec)
-		nameWords := utf16.Encode([]rune(newName))
-		numNameEntries := (len(nameWords) + nameCharsPerEntry - 1) / nameCharsPerEntry
-		freeOff := exfatFindFreeSlot(oldBuf, 2+numNameEntries)
-		if freeOff < 0 {
-			return fmt.Errorf("exfat: directory is full")
+		if sameDir {
+			// The deletion only marks entries unused, so offsets stay valid.
+			oldOff, oldSec = exfatFindEntry(oldBuf, oldName)
+			if oldOff < 0 {
+				return fmt.Errorf("exfat: %q not found: %w", oldPath, iofs.ErrNotExist)
+			}
 		}
-		copy(oldBuf[freeOff:], fs.entrySet(newName, oldAttrs, oldCluster, oldSize))
-		return fs.writeDirBuf(oldParentCluster, oldBuf)
 	}
-
-	// Cross-directory rename
 	exfatDeleteEntry(oldBuf, oldOff, oldSec)
-	if err := fs.writeDirBuf(oldParentCluster, oldBuf); err != nil {
-		return err
-	}
 	nameWords := utf16.Encode([]rune(newName))
 	numNameEntries := (len(nameWords) + nameCharsPerEntry - 1) / nameCharsPerEntry
 	freeOff := exfatFindFreeSlot(newBuf, 2+numNameEntries)
 	if freeOff < 0 {
 		return fmt.Errorf("exfat: destination directory is full")
 	}
-	copy(newBuf[freeOff:], fs.entrySet(newName, oldAttrs, oldCluster, oldSize))
-	return fs.writeDirBuf(newParentCluster, newBuf)
+	// The entry keeps the stream flags it had: a NoFatChain file has no FAT
+	// chain, and rewriting it as a FAT-chained one would lose its data.
+	copy(newBuf[freeOff:], withStreamFlags(fs.entrySet(newName, oldAttrs, oldCluster, oldSize), oldFlags))
+	if !sameDir {
+		if err := fs.writeDirBuf(newParentCluster, newBuf); err != nil {
+			return err
+		}
+	}
+	if err := fs.writeDirBuf(oldParentCluster, oldBuf); err != nil {
+		return err
+	}
+	return plan.apply(fs)
 }
 
+// withStreamFlags sets the GeneralSecondaryFlags of the stream extension of an
+// entry set and refreshes its checksum.
+func withStreamFlags(set []byte, flags uint8) []byte {
+	set[dirEntrySize+1] = flags
+	binary.LittleEndian.PutUint16(set[2:4], exfatEntrySetChecksum(set))
+	return set
+}
+
+// checkNotInside refuses a move of the directory at dir into itself or any
+// directory below it. The walk is iterative and bounded by the heap size.
+func (fs *exfatFS) checkNotInside(dir, target uint32) error {
+	if dir == target {
+		return fmt.Errorf("a directory cannot be moved into itself")
+	}
+	le := binary.LittleEndian
+	seen := map[uint32]bool{dir: true}
+	stack := []uint32{dir}
+	for len(stack) > 0 {
+		cur := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		buf, err := fs.readDirBuf(cur)
+		if err != nil {
+			return err
+		}
+		for off := 0; off+dirEntrySize <= len(buf); off += dirEntrySize {
+			e := buf[off : off+dirEntrySize]
+			if e[0] == exfatEntryEnd {
+				break
+			}
+			if e[0] != exfatEntryFile {
+				continue
+			}
+			n := int(e[1])
+			if n < 2 || off+(n+1)*dirEntrySize > len(buf) {
+				continue
+			}
+			s := buf[off+dirEntrySize : off+2*dirEntrySize]
+			if s[0] == exfatEntryStream && le.Uint16(e[4:6])&uint16(exfatAttrDir) != 0 {
+				c := le.Uint32(s[20:24])
+				if c >= 2 && !seen[c] {
+					if c == target {
+						return fmt.Errorf("a directory cannot be moved into its own subtree")
+					}
+					if uint64(len(seen)) > uint64(fs.info.ClusterCount) {
+						return fmt.Errorf("directory tree larger than the cluster heap")
+					}
+					seen[c] = true
+					stack = append(stack, c)
+				}
+			}
+			off += n * dirEntrySize
+		}
+	}
+	return nil
+}
+
+// readInfo decodes the boot sector and cross-checks the geometry it claims
+// (spec 3.1.x): every region it names must exist, fit its neighbours, and fit
+// the volume. The FAT write path and the cluster arithmetic all trust these
+// numbers.
 func readInfo(r io.ReaderAt, partOffset int64) (Info, error) {
+	info, err := readInfoUnchecked(r, partOffset)
+	if err != nil {
+		return Info{}, err
+	}
+	return info, info.checkGeometry()
+}
+
+func (i Info) checkGeometry() error {
+	bps := uint64(1) << i.BytesPerSectorShift
+	if i.ClusterCount > 0xFFFFFFFF-10 {
+		return fmt.Errorf("exfat: cluster count %d exceeds the format limit", i.ClusterCount)
+	}
+	if uint64(i.FATLength)*bps < (uint64(i.ClusterCount)+2)*4 {
+		return fmt.Errorf("exfat: FAT of %d sectors cannot hold %d clusters", i.FATLength, i.ClusterCount)
+	}
+	if uint64(i.FATOffset)+uint64(i.FATLength)*uint64(i.NumberOfFATs) > uint64(i.ClusterHeapOffset) {
+		return fmt.Errorf("exfat: FAT region overlaps the cluster heap")
+	}
+	spc := uint64(1) << i.SectorsPerClusterShift
+	if uint64(i.ClusterHeapOffset)+uint64(i.ClusterCount)*spc > i.VolumeLength {
+		return fmt.Errorf("exfat: cluster heap runs past the end of the volume")
+	}
+	return nil
+}
+
+// readInfoUnchecked decodes the boot sector's fields without the geometry
+// cross-check; tests of the secondary bounds use it to build a volume whose
+// claims exceed its image.
+func readInfoUnchecked(r io.ReaderAt, partOffset int64) (Info, error) {
 	buf := make([]byte, sectorSize)
 	if _, err := r.ReadAt(buf, partOffset); err != nil {
 		return Info{}, fmt.Errorf("exfat: read boot sector: %w", err)
@@ -923,6 +1070,9 @@ func (fs *exfatFS) writeDirBuf(startCluster uint32, buf []byte) error {
 		if cluster < 2 || cluster >= 0xFFFFFFF7 {
 			return fmt.Errorf("exfat: directory chain from %d: invalid cluster %d", startCluster, cluster)
 		}
+		if !fs.validCluster(cluster) {
+			return fmt.Errorf("exfat: directory chain from %d: cluster %d is outside the cluster heap (2..%d)", startCluster, cluster, uint64(fs.info.ClusterCount)+1)
+		}
 		if err := guard.Next(); err != nil {
 			return fmt.Errorf("exfat: directory chain from %d: %w", startCluster, err)
 		}
@@ -1076,6 +1226,9 @@ func (fs *exfatFS) readClusterChain(start uint32, size uint64) ([]byte, error) {
 		}
 		if uint64(len(buf)) >= size {
 			break
+		}
+		if !fs.validCluster(cluster) {
+			return nil, fmt.Errorf("exfat: cluster chain from %d: cluster %d is outside the cluster heap (2..%d)", start, cluster, uint64(fs.info.ClusterCount)+1)
 		}
 		if err := seen.Check(uint64(cluster)); err != nil {
 			return nil, fmt.Errorf("exfat: cluster chain from %d: %w", start, err)
@@ -1261,8 +1414,14 @@ func (fs *exfatFS) allocCluster() (uint32, error) {
 // found at Open time, when c is out of range, or when c falls past the
 // recorded bitmap length.
 func (fs *exfatFS) setBitmapBit(c uint32, allocated bool) error {
+	if fs.bitmapErr != nil {
+		return fs.bitmapErr
+	}
 	if fs.bitmapCluster < 2 || c < 2 {
 		return nil
+	}
+	if !fs.validCluster(c) {
+		return fmt.Errorf("exfat: cluster %d is outside the cluster heap (2..%d)", c, uint64(fs.info.ClusterCount)+1)
 	}
 	bitIndex := uint64(c - 2)
 	byteIndex := bitIndex / 8
@@ -1289,6 +1448,12 @@ func (fs *exfatFS) setBitmapBit(c uint32, allocated bool) error {
 
 // setFATEntry writes a 32-bit FAT entry for cluster.
 func (fs *exfatFS) setFATEntry(cluster uint32, value uint32) error {
+	// The FAT holds ClusterCount+2 entries (readInfo checks it fits); a cluster
+	// number read from a directory entry or from the FAT itself is untrusted
+	// and must not address anything past them.
+	if !fs.validCluster(cluster) {
+		return fmt.Errorf("exfat: FAT entry for cluster %d is outside the FAT (clusters 2..%d)", cluster, uint64(fs.info.ClusterCount)+1)
+	}
 	fatBase := fs.info.FATOffsetBytes(fs.partOffset)
 	off := fatBase + int64(cluster)*4
 	var buf [4]byte
@@ -1302,37 +1467,124 @@ func (fs *exfatFS) setFATEntry(cluster uint32, value uint32) error {
 // freeChain marks every cluster in the FAT chain starting at start as free,
 // and (when a bitmap is present) clears their bitmap bits to keep the FAT
 // and Allocation Bitmap in sync.
+//
+// The chain is walked and validated in full BEFORE anything is written: a
+// chain that leaves the heap, loops or runs too long is refused with the
+// volume untouched, instead of half of it having been freed first.
 func (fs *exfatFS) freeChain(start uint32) error {
-	fs.entries.drop() // freed clusters may be reused: no cached directory may point at them
+	return fs.freeEntryData(start, 0, 0)
+}
+
+// freeEntryData frees the allocation a directory entry owns, addressing it the
+// way the entry says it is laid out (spec 6.3.4.2 NoFatChain): a NoFatChain
+// entry owns the consecutive run of ceil(size/ClusterSize) clusters from
+// start, its FAT entries are not meaningful, and walking the FAT for it frees
+// only the first cluster and leaks the rest. Anything else is a FAT chain.
+func (fs *exfatFS) freeEntryData(start uint32, flags uint8, size uint64) error {
+	plan, err := fs.planFree(start, flags, size)
+	if err != nil {
+		return err
+	}
+	return plan.apply(fs)
+}
+
+// freePlan is a validated list of clusters to release. Building it reads the
+// volume and writes nothing, so a caller can refuse a hostile entry before it
+// has changed anything, and release the old allocation only once the new one
+// is safely in place.
+type freePlan struct {
+	clusters []uint32
+	clearFAT bool
+}
+
+func (p freePlan) apply(fs *exfatFS) error {
+	if len(p.clusters) == 0 {
+		return nil
+	}
+	fs.entries.drop()
+	return fs.freeClusters(p.clusters, p.clearFAT)
+}
+
+// planFree validates the allocation a directory entry owns (see
+// freeEntryData) and returns what freeing it would release.
+func (fs *exfatFS) planFree(start uint32, flags uint8, size uint64) (freePlan, error) {
+	if start < 2 {
+		return freePlan{}, nil
+	}
+	if fs.bitmapErr != nil {
+		return freePlan{}, fs.bitmapErr
+	}
+	if flags&exfatFlagNoFatChain == 0 {
+		chain, err := fs.chainOf(start)
+		return freePlan{clusters: chain, clearFAT: true}, err
+	}
+	if !fs.validCluster(start) {
+		return freePlan{}, fmt.Errorf("exfat: free run from cluster %d: outside the cluster heap (2..%d)", start, uint64(fs.info.ClusterCount)+1)
+	}
+	cs := fs.info.ClusterSize()
+	n := size / cs
+	if size%cs != 0 {
+		n++
+	}
+	if n == 0 {
+		n = 1 // an allocation-possible entry owns at least its first cluster
+	}
+	if uint64(start)+n-1 > uint64(fs.info.ClusterCount)+1 {
+		return freePlan{}, fmt.Errorf("exfat: free run of %d clusters from %d runs past the cluster heap", n, start)
+	}
+	run := make([]uint32, n)
+	for i := range run {
+		run[i] = start + uint32(i)
+	}
+	return freePlan{clusters: run}, nil
+}
+
+// chainOf follows the FAT from start and returns every cluster of the chain,
+// refusing a cluster outside the heap, a cycle, or a chain longer than the
+// heap (finding C1). A chain that ends on a free or reserved entry ends there,
+// as it always did.
+func (fs *exfatFS) chainOf(start uint32) ([]uint32, error) {
 	fatBase := fs.info.FATOffsetBytes(fs.partOffset)
-	// Bound the walk to ClusterCount+1 iterations and reject a cyclic /
-	// self-referential chain, so a corrupt FAT cannot make freeChain loop
-	// forever (finding C1).
 	guard := safeio.NewLoopGuard(int(fs.info.ClusterCount) + 1)
 	var seen safeio.VisitSet
+	var chain []uint32
 	cluster := start
 	for cluster >= 2 && cluster < 0xFFFFFFF7 {
+		if !fs.validCluster(cluster) {
+			return nil, fmt.Errorf("exfat: free chain from %d: cluster %d is outside the cluster heap (2..%d)", start, cluster, uint64(fs.info.ClusterCount)+1)
+		}
 		if err := guard.Next(); err != nil {
-			return fmt.Errorf("exfat: free chain from %d: %w", start, err)
+			return nil, fmt.Errorf("exfat: free chain from %d: %w", start, err)
 		}
 		if err := seen.Check(uint64(cluster)); err != nil {
-			return fmt.Errorf("exfat: free chain from %d: %w", start, err)
+			return nil, fmt.Errorf("exfat: free chain from %d: %w", start, err)
 		}
+		chain = append(chain, cluster)
 		var next [4]byte
 		if _, err := fs.f.ReadAt(next[:], fatBase+int64(cluster)*4); err != nil {
-			return fmt.Errorf("exfat: read FAT entry for cluster %d: %w", cluster, err)
+			return nil, fmt.Errorf("exfat: read FAT entry for cluster %d: %w", cluster, err)
 		}
 		nextCluster := binary.LittleEndian.Uint32(next[:])
-		if err := fs.setFATEntry(cluster, 0); err != nil {
-			return err
-		}
-		if err := fs.setBitmapBit(cluster, false); err != nil {
-			return err
-		}
 		if nextCluster >= 0xFFFFFFF8 {
 			break
 		}
 		cluster = nextCluster
+	}
+	return chain, nil
+}
+
+// freeClusters clears the bitmap bit of every cluster and, when clearFAT is
+// set, its FAT entry. A NoFatChain run has no FAT entries to clear.
+func (fs *exfatFS) freeClusters(clusters []uint32, clearFAT bool) error {
+	for _, c := range clusters {
+		if clearFAT {
+			if err := fs.setFATEntry(c, 0); err != nil {
+				return err
+			}
+		}
+		if err := fs.setBitmapBit(c, false); err != nil {
+			return err
+		}
 	}
 	return nil
 }

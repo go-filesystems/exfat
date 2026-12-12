@@ -45,7 +45,7 @@ func TestBomb_OpenDoesNotReserveAClusterTheImageLacks(t *testing.T) {
 
 func TestBomb_ReadClusterChainDoesNotReserveAClusterTheImageLacks(t *testing.T) {
 	boot := bombBoot(16, 280, 4096)
-	info, err := readInfo(&mockDisk{data: boot}, 0)
+	info, err := readInfoUnchecked(&mockDisk{data: boot}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,7 +68,7 @@ func TestBomb_ReadClusterChainDoesNotReserveAClusterTheImageLacks(t *testing.T) 
 // two claims, not by the 64 KiB image.
 func TestBomb_ContiguousRunBoundedByImage(t *testing.T) {
 	boot := bombBoot(0, 8, 1<<22) // 512-byte clusters, heap at byte 4096
-	info, err := readInfo(&mockDisk{data: boot}, 0)
+	info, err := readInfoUnchecked(&mockDisk{data: boot}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,7 +98,7 @@ func TestBomb_ContiguousRunBoundedByImage(t *testing.T) {
 // entirely past the end lists nothing.
 func TestBomb_ContiguousRunBoundIsExact(t *testing.T) {
 	boot := bombBoot(0, 8, 1<<22)
-	info, _ := readInfo(&mockDisk{data: boot}, 0)
+	info, _ := readInfoUnchecked(&mockDisk{data: boot}, 0)
 	for _, tc := range []struct {
 		image int
 		start uint32
@@ -122,7 +122,7 @@ func TestBomb_ContiguousRunBoundIsExact(t *testing.T) {
 // The bitmap length is a claim in the root directory.
 func TestBomb_BitmapReadBoundedByImage(t *testing.T) {
 	boot := bombBoot(0, 8, 1<<22)
-	info, _ := readInfo(&mockDisk{data: boot}, 0)
+	info, _ := readInfoUnchecked(&mockDisk{data: boot}, 0)
 	fs := newMockFSWithErrors(make([]byte, 64<<10), info, 0, nil, nil)
 	fs.bitmapCluster = 2
 	var err error
