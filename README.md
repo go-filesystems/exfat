@@ -45,8 +45,11 @@ out-of-memory kill:
 - an allocation bitmap larger than the image is refused;
 - every FAT entry and bitmap bit written is first checked to lie inside the FAT
   or bitmap the boot sector describes, and the boot sector is cross-checked
-  (FAT, cluster heap and root cluster must fit in the volume), so a hostile
-  image cannot steer a write outside the volume;
+  (FAT, cluster heap and root cluster must fit in the volume), so writes stay
+  inside the FAT, bitmap and heap the boot sector describes. The boot
+  sector's `VolumeLength` is not yet checked against the partition or image
+  size, so on a partitioned disk an image that overstates it can still reach
+  the next partition ([#62](https://github.com/go-filesystems/exfat/issues/62));
 - a cluster number outside the heap is refused when a chain, a directory or a
   free list is walked, and a hostile free list is refused before any bit is
   cleared (the volume is left untouched).
@@ -54,7 +57,8 @@ out-of-memory kill:
 `WriteFile` and `Rename` plan and validate everything before the first write,
 and a refusal leaves the volume byte-identical (`Rename` also keeps the
 `NoFatChain` flag, refuses a directory move into itself or its own subtree, and
-refuses to replace a directory by a file or the reverse). `Truncate` validates
+refuses to replace a directory by a file, a file by a directory, or a
+directory by a directory). `Truncate` validates
 before it frees but still frees before it writes the new data, so a failing
 disk can lose the tail; see
 [#52](https://github.com/go-filesystems/exfat/issues/52).
